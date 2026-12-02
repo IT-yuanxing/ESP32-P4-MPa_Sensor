@@ -25,17 +25,31 @@
 #define SENSOR_TX_GPIO GPIO_NUM_37
 #define SENSOR_RX_GPIO GPIO_NUM_38
 #define SENSOR_BAUD_RATE 9600
+#define SENSOR_COMMAND_TERMINATOR "\r\n"
 #define SENSOR_RX_BUF_SIZE 256
-#define FIRST_BYTE_MS 700
-#define FRAME_MS 700
-#define BYTE_GAP_MS 80
+#define FIRST_BYTE_MS 150
+#define FRAME_MS 250
+#define BYTE_GAP_MS 50
+#define SENSOR_QUERY_MAX_ATTEMPTS 3
+#define SENSOR_QUERY_COUNT 4
+#define RX_SETTLE_MS 0
+#define RX_RETRY_SETTLE_MS 150
+#define SENSOR_POLL_INTERVAL_MS 150
 
 static const char *TAG = "pressure_sensor";
 static QueueHandle_t uart_events;
 static unsigned uart_errors, retries, failures, late_bytes;
-static unsigned first_max[3], frame_max[3], successes[3];
-static char last_responses[3][128];
-static const char *const commands[] = {"?0", "?2", "?P"};
+static unsigned first_max[SENSOR_QUERY_COUNT], frame_max[SENSOR_QUERY_COUNT];
+static unsigned successes[SENSOR_QUERY_COUNT];
+static char last_responses[SENSOR_QUERY_COUNT][128];
+static const char *const commands[SENSOR_QUERY_COUNT] = {"?0", "?2", "?P", "?adc_raw"};
+static const unsigned query_order[SENSOR_QUERY_COUNT] = {2, 0, 3, 1};
+static const char *const reading_prefixes[SENSOR_QUERY_COUNT] = {
+    "", "", "P=", "adc_raw="};
+static const char *const wire_units[SENSOR_QUERY_COUNT] = {
+    "", "KPa", "KPa", "mV"};
+static const char *const display_units[SENSOR_QUERY_COUNT] = {
+    " C", " kPa", " kPa", " mV"};
 static unsigned current_attempt;
 
 static void report_failure(unsigned query, const char *reason,
@@ -48,7 +62,7 @@ static void report_failure(unsigned query, const char *reason,
         snprintf(hex + i * 3, 4, "%02X ", (unsigned char)raw[i]);
     }
     hex[count * 3] = '\0';
-    ESP_LOGW(TAG, "query=%s attempt=%u reason=%s elapsed=%ums bytes=%u hex=[%s]",
+    ESP_LOGD(TAG, "query=%s attempt=%u reason=%s elapsed=%ums bytes=%u hex=[%s]",
              commands[query], current_attempt, reason, wait_ms, (unsigned)size, hex);
 }
 
@@ -81,6 +95,11 @@ static bool valid_reply(unsigned query, char *reply)
 
     if (query == 2 && strncmp(value, "P=", 2) == 0)
         value += 2;
+    else if (query == 3 && strncmp(value, "adc_raw=", 8) == 0)
+        value += 8;
+    else if (query == 3)
+        return false;
+
     char *end;
     double number = strtod(value, &end);
     if (end == value || !isfinite(number))
@@ -90,11 +109,13 @@ static bool valid_reply(unsigned query, char *reply)
 
     if (query == 0)
         return *end == '\0';
+    if (query == 3)
+        return strcmp(end, "mV") == 0;
     return strcmp(end, "KPa") == 0 || strcmp(end, "kPa") == 0;
 }
 
-// Only this task consumes the UART queue. Drain delayed frames before another request.
-static bool settle_rx(unsigned minimum_ms)
+// Only this task consumes the UART queue. Drain pending bytes before another request.
+static bool settle_rx(unsigned quiet_ms)
 {
     TickType_t start = xTaskGetTickCount(), last = start;
     uart_event_t event;
@@ -111,12 +132,17 @@ static bool settle_rx(unsigned minimum_ms)
             last = xTaskGetTickCount();
         }
         int n;
+        unsigned discarded = 0;
         while ((n = uart_read_bytes(SENSOR_UART, discard, sizeof(discard), 0)) > 0)
         {
-            late_bytes += n;
+            late_bytes += (unsigned)n;
+            discarded += (unsigned)n;
             last = xTaskGetTickCount();
         }
-        if (elapsed_ms(start) >= minimum_ms && elapsed_ms(last) >= 200)
+        if (discarded)
+            ESP_LOGW(TAG, "discarded late UART bytes=%u total=%u", discarded,
+                     late_bytes);
+        if (elapsed_ms(last) >= quiet_ms)
             return true;
     } while (elapsed_ms(start) < 1000);
     return false;
@@ -129,13 +155,24 @@ static int sensor_query(unsigned query, char *response, size_t response_size)
 
     response[0] = '\0';
     const char *command = commands[query];
-    const char *sent_command = command;
     size_t command_length = strlen(command);
-    const int written = uart_write_bytes(SENSOR_UART, sent_command, command_length);
-    if (written != (int)command_length)
+    const size_t terminator_length = sizeof(SENSOR_COMMAND_TERMINATOR) - 1;
+    char tx_command[sizeof("?adc_raw") + sizeof(SENSOR_COMMAND_TERMINATOR) - 1];
+    const size_t tx_length = command_length + terminator_length;
+    if (tx_length >= sizeof(tx_command))
+    {
+        ESP_LOGE(TAG, "UART command is too long");
+        return 0;
+    }
+    memcpy(tx_command, command, command_length);
+    memcpy(tx_command + command_length, SENSOR_COMMAND_TERMINATOR,
+           terminator_length + 1);
+
+    const int written = uart_write_bytes(SENSOR_UART, tx_command, tx_length);
+    if (written != (int)tx_length)
     {
         ESP_LOGW(TAG, "UART write incomplete: %d/%u bytes", written,
-                 (unsigned)command_length);
+                 (unsigned)tx_length);
         return 0;
     }
     ESP_ERROR_CHECK(uart_wait_tx_done(SENSOR_UART, pdMS_TO_TICKS(100)));
@@ -205,13 +242,13 @@ static int sensor_query(unsigned query, char *response, size_t response_size)
     return (int)total;
 }
 
-static void print_reading(const char *label, const char *reply,
-                          const char *prefix, const char *wire_unit,
-                          const char *display_unit)
+static void print_value(const char *reply, const char *prefix,
+                        const char *wire_unit, const char *display_unit,
+                        bool fresh)
 {
     if (reply[0] == '\0')
     {
-        printf("- %s: no response\n", label);
+        printf("--");
         return;
     }
 
@@ -231,17 +268,19 @@ static void print_reading(const char *label, const char *reply,
     if (end == value || (strcmp(unit, wire_unit) != 0 &&
                          !(strcmp(wire_unit, "KPa") == 0 && strcmp(unit, "kPa") == 0)))
     {
-        printf("- %s: invalid reply (%s)\n", label, reply);
+        printf("--");
         return;
     }
 
+    if (!fresh)
+        putchar('~');
     if (*value == '-')
     {
-        printf("- %s: -%.*s%s\n", label, (int)(end - value - 1), value + 1, display_unit);
+        printf("-%.*s%s", (int)(end - value - 1), value + 1, display_unit);
     }
     else
     {
-        printf("- %s: %.*s%s\n", label, (int)(end - value), value, display_unit);
+        printf("%.*s%s", (int)(end - value), value, display_unit);
     }
 }
 
@@ -272,45 +311,66 @@ void app_main(void)
 
     ESP_LOGI(TAG, "UART0 sensor ready: TX=GPIO37 RX=GPIO38 baud=9600");
 
-    char responses[3][128];
     memset(last_responses, 0, sizeof(last_responses));
     vTaskDelay(pdMS_TO_TICKS(500));
+    printf("Snapshot: ~ means cached value, -- means no value\n");
 
+    bool range_loaded = false;
     while (true)
     {
-        for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i)
+        TickType_t cycle_start = xTaskGetTickCount();
+        bool fresh[SENSOR_QUERY_COUNT] = {false};
+        for (size_t order = 0; order < SENSOR_QUERY_COUNT; ++order)
         {
-            memcpy(responses[i], last_responses[i], sizeof(responses[i]));
-            for (unsigned attempt = 0; attempt < 2; ++attempt)
+            const unsigned i = query_order[order];
+            if (i == 1 && range_loaded)
+                continue;
+
+            char response[sizeof(last_responses[i])];
+            bool received = false;
+            const unsigned max_attempts = i < 2 ? 1 : SENSOR_QUERY_MAX_ATTEMPTS;
+            for (unsigned attempt = 0; attempt < max_attempts; ++attempt)
             {
                 current_attempt = attempt + 1;
-                if (!settle_rx(attempt ? 600 : 300))
+                if (!settle_rx(attempt ? RX_RETRY_SETTLE_MS : RX_SETTLE_MS))
                 {
                     report_failure(i, "rx_not_idle", "", 0, 1000);
                     break;
                 }
                 if (attempt)
                     ++retries;
-                if (sensor_query(i, responses[i], sizeof(responses[i])) > 0)
+                if (sensor_query(i, response, sizeof(response)) > 0)
+                {
+                    memcpy(last_responses[i], response, sizeof(response));
+                    fresh[i] = true;
+                    if (i == 1)
+                        range_loaded = true;
+                    received = true;
                     break;
+                }
             }
-            if (responses[i][0])
-            {
-                memcpy(last_responses[i], responses[i], sizeof(responses[i]));
-            }
-            else
+            if (!received)
             {
                 ++failures;
-                memcpy(responses[i], last_responses[i], sizeof(responses[i]));
             }
-            vTaskDelay(pdMS_TO_TICKS(1000));
         }
-
-        print_reading("Temperature", responses[0], "", "", " C");
-        print_reading("Range", responses[1], "", "KPa", " kPa");
-        print_reading("Pressure", responses[2], "P=", "KPa", " kPa");
+    
+        printf("T=");
+        print_value(last_responses[0], reading_prefixes[0], wire_units[0],
+                    display_units[0], fresh[0]);
+        printf(" | Range=");
+        print_value(last_responses[1], reading_prefixes[1], wire_units[1],
+                    display_units[1], fresh[1] || range_loaded);
+        printf(" | Pressure=");
+        print_value(last_responses[2], reading_prefixes[2], wire_units[2],
+                    display_units[2], fresh[2]);
+        printf(" | ADC raw=");
+        print_value(last_responses[3], reading_prefixes[3], wire_units[3],
+                    display_units[3], fresh[3]);
         printf("\n");
         fflush(stdout);
-        vTaskDelay(pdMS_TO_TICKS(1500));
+        unsigned cycle_ms = elapsed_ms(cycle_start);
+        if (cycle_ms < SENSOR_POLL_INTERVAL_MS)
+            vTaskDelay(pdMS_TO_TICKS(SENSOR_POLL_INTERVAL_MS - cycle_ms));
     }
 }
